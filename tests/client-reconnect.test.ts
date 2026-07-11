@@ -102,3 +102,19 @@ test('a stale socket close event does not reconnect the replacement socket', asy
 
 	assert.equal(FakeWebSocket.instances.length, 2);
 });
+
+test('ping timeout reconnect errors are emitted instead of becoming unhandled rejections', async () => {
+	const client = createFastClient();
+	client.connect();
+	client.keepalive.pingTimeoutSeconds = 0;
+	const errors: Error[] = [];
+	client.on('error', error => errors.push(error));
+
+	(client as unknown as { ping(): void }).ping();
+	await new Promise(resolve => setTimeout(resolve, 0));
+	client.close();
+	await new Promise(resolve => setTimeout(resolve, 0));
+
+	assert.equal(errors.length, 1);
+	assert.match(errors[0].message, /Reconnect cancelled/);
+});

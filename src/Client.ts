@@ -238,6 +238,11 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			this.socket.close();
 		}
 	}
+	private requestReconnect(reason: string) {
+		void this.reconnect(reason).catch(err => {
+			this.emit('error', err as Error);
+		});
+	}
 	private onSocketMessage(event: MessageEvent<string>) {
 		event.data.trim().split('\r\n').forEach(line => this.onIrcLine(line));
 	}
@@ -246,9 +251,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		clearTimeout(this.keepalive.pingTimeout);
 		this.clearChannels();
 		if(!this.wasCloseCalled && !this.keepalive.cancelReconnect) {
-			this.reconnect('Socket was closed unexpectedly').catch(err => {
-				this.emit('error', err);
-			});
+			this.requestReconnect('Socket was closed unexpectedly');
 		}
 		this.emit('close', {
 			reason: event.reason,
@@ -1185,7 +1188,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		this.keepalive.lastPingSent = Date.now();
 		this.sendIrc({ command: 'PING' });
 		this.keepalive.pingTimeout = setTimeout(() => {
-			this.reconnect('Ping timeout exceeded');
+			this.requestReconnect('Ping timeout exceeded');
 		}, this.keepalive.pingTimeoutSeconds * 1000);
 	}
 	private async joinPendingChannels() {
