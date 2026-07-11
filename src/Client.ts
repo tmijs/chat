@@ -159,10 +159,18 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		this.didConnectAnonymously = undefined;
 		const socket = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
 		this.socket = socket;
-		socket.onmessage = e => this.onSocketMessage(e);
-		socket.onclose = e => this.onSocketClose(e);
-		socket.onopen = e => this.onSocketOpen(e);
-		socket.onerror = e => this.onSocketError(e);
+		socket.onmessage = e => {
+			if(this.socket === socket) this.onSocketMessage(e);
+		};
+		socket.onclose = e => {
+			if(this.socket === socket) this.onSocketClose(e);
+		};
+		socket.onopen = e => {
+			if(this.socket === socket) this.onSocketOpen(e);
+		};
+		socket.onerror = e => {
+			if(this.socket === socket) this.onSocketError(e);
+		};
 	}
 	close() {
 		this.wasCloseCalled = true;

@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict';
+import { afterEach, beforeEach, test } from 'node:test';
+
+import { Client } from '../dist/tmi.node.mjs';
+
+class FakeWebSocket {
+	static readonly CONNECTING = 0;
+	static readonly OPEN = 1;
+	static readonly CLOSING = 2;
+	static readonly CLOSED = 3;
+	static instances: FakeWebSocket[] = [];
+
+	readyState = FakeWebSocket.OPEN;
+	onclose: ((event: CloseEvent) => void) | null = null;
+	onerror: ((event: Event) => void) | null = null;
+	onmessage: ((event: MessageEvent<string>) => void) | null = null;
+	onopen: ((event: Event) => void) | null = null;
+	sent: string[] = [];
+	readonly url: string;
+
+	constructor(url: string) {
+		this.url = url;
+		FakeWebSocket.instances.push(this);
+	}
+
+	close() {
+		this.readyState = FakeWebSocket.CLOSED;
+	}
+
+	send(message: string) {
+		this.sent.push(message);
+	}
+
+	emitClose(reason = '', code = 1006) {
+		this.readyState = FakeWebSocket.CLOSED;
+		this.onclose?.({ reason, code } as CloseEvent);
+	}
+}
+
+const originalWebSocket = globalThis.WebSocket;
+
+beforeEach(() => {
+	FakeWebSocket.instances = [];
+	globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+});
+
+afterEach(() => {
+	globalThis.WebSocket = originalWebSocket;
+});
+
+function createFastClient() {
+	const client = new Client();
+	client.keepalive.reconnectAttempts = -100;
+	return client;
+}
+
+test('a stale socket close event does not reconnect the replacement socket', async () => {
+	const client = createFastClient();
+	client.connect();
+	const staleSocket = FakeWebSocket.instances[0];
+
+	await client.reconnect('replace socket');
+	assert.equal(FakeWebSocket.instances.length, 2);
+
+	staleSocket.emitClose('late close');
+	await new Promise(resolve => setTimeout(resolve, 5));
+
+	assert.equal(FakeWebSocket.instances.length, 2);
+});
