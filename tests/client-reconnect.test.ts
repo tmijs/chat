@@ -54,6 +54,21 @@ function createFastClient() {
 	return client;
 }
 
+test('concurrent reconnect requests share one operation', async () => {
+	const client = createFastClient();
+	client.connect();
+	const reconnectEvents: unknown[] = [];
+	client.on('reconnecting', event => reconnectEvents.push(event));
+
+	const first = client.reconnect('first request');
+	const second = client.reconnect('second request');
+
+	assert.strictEqual(second, first);
+	await first;
+	assert.equal(reconnectEvents.length, 1);
+	assert.equal(FakeWebSocket.instances.length, 2);
+});
+
 test('a stale socket close event does not reconnect the replacement socket', async () => {
 	const client = createFastClient();
 	client.connect();

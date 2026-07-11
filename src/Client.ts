@@ -138,6 +138,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	identity = new Identity();
 	didConnectAnonymously?: boolean;
 	wasCloseCalled = false;
+	private reconnectPromise?: Promise<void>;
 	constructor(opts?: Partial<ClientOptions>) {
 		super();
 		this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => {
@@ -178,7 +179,14 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			this.socket.close();
 		}
 	}
-	async reconnect(reason: string = 'reconnect called') {
+	reconnect(reason: string = 'reconnect called') {
+		if(this.reconnectPromise) return this.reconnectPromise;
+		this.reconnectPromise = this.performReconnect(reason).finally(() => {
+			this.reconnectPromise = undefined;
+		});
+		return this.reconnectPromise;
+	}
+	private async performReconnect(reason: string) {
 		if(this.keepalive.reconnectTimeout) {
 			throw new Error('Cannot reconnect while already reconnecting');
 		}
