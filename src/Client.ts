@@ -175,9 +175,8 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	}
 	close() {
 		this.wasCloseCalled = true;
-		if(this.isConnected()) {
-			this.socket.close();
-		}
+		this.keepalive.cancelReconnect?.();
+		this.closeSocket();
 	}
 	reconnect(reason: string = 'reconnect called') {
 		if(this.reconnectPromise) return this.reconnectPromise;
@@ -190,13 +189,8 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		if(this.keepalive.reconnectTimeout) {
 			throw new Error('Cannot reconnect while already reconnecting');
 		}
-		this.close();
+		this.closeSocket();
 		const reconnectWaitTime = Math.min(1000 * 1.23 ** this.keepalive.reconnectAttempts++, 60_000);
-		this.emit('reconnecting', {
-			attempts: this.keepalive.reconnectAttempts,
-			waitTime: reconnectWaitTime,
-			reason
-		});
 		let hasSettled = false;
 		let resolve: () => void;
 		let reject: (reason: any) => void;
@@ -223,6 +217,11 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 				resolve();
 			}
 		}, reconnectWaitTime);
+		this.emit('reconnecting', {
+			attempts: this.keepalive.reconnectAttempts,
+			waitTime: reconnectWaitTime,
+			reason
+		});
 		try {
 			await promise;
 		} catch(err) {
@@ -232,6 +231,11 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			this.keepalive.cancelReconnect = undefined;
 			this.keepalive.reconnectTimeout = undefined;
 			throw err;
+		}
+	}
+	private closeSocket() {
+		if(this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED) {
+			this.socket.close();
 		}
 	}
 	private onSocketMessage(event: MessageEvent<string>) {

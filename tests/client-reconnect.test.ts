@@ -69,6 +69,26 @@ test('concurrent reconnect requests share one operation', async () => {
 	assert.equal(FakeWebSocket.instances.length, 2);
 });
 
+test('close cancels a pending reconnect', async () => {
+	const client = new Client();
+	client.connect();
+	const reconnect = client.reconnect('network failure');
+
+	client.close();
+
+	await assert.rejects(reconnect, /Reconnect cancelled/);
+	assert.equal(FakeWebSocket.instances.length, 1);
+});
+
+test('close from a reconnecting listener cancels the reconnect', async () => {
+	const client = new Client();
+	client.connect();
+	client.on('reconnecting', () => client.close());
+
+	await assert.rejects(client.reconnect('network failure'), /Reconnect cancelled/);
+	assert.equal(FakeWebSocket.instances.length, 1);
+});
+
 test('a stale socket close event does not reconnect the replacement socket', async () => {
 	const client = createFastClient();
 	client.connect();
