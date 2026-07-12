@@ -1,5 +1,5 @@
 import { Client } from './Client';
-export { AuthenticationError, Client, CommandTimeoutError, ConnectionClosedError } from './Client';
+export { AuthenticationError, Client, CommandTimeoutError, ConnectionClosedError, ProtocolError } from './Client';
 export type * from './Client';
 import { parseTag } from './irc';
 export * from './irc';

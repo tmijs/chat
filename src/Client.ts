@@ -97,6 +97,15 @@ export class CommandTimeoutError extends Error {
 	}
 }
 
+export class ProtocolError extends Error {
+	readonly line: string;
+	constructor(message: string, line: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = 'ProtocolError';
+		this.line = line.slice(0, 200);
+	}
+}
+
 export type OtherEvents = {
 	ircMessage: [ ircMessage: IrcMessage ];
 	error: [ error: Error ];
@@ -393,7 +402,17 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		});
 	}
 	private onSocketMessage(event: MessageEvent<string>) {
-		event.data.trim().split('\r\n').forEach(line => this.onIrcLine(line));
+		event.data.trim().split('\r\n').forEach(line => {
+			try {
+				if(!this.onIrcLine(line)) {
+					this.emit('error', new ProtocolError('Unable to parse IRC line', line));
+				}
+			} catch(error) {
+				this.emit('error', error instanceof ProtocolError
+					? error
+					: new ProtocolError('IRC message handler failed', line, { cause: error }));
+			}
+		});
 	}
 	private onSocketClose(event: CloseEvent) {
 		clearInterval(this.keepalive.pingInterval);
@@ -478,9 +497,10 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	onIrcLine(line: string) {
 		const ircMessage = parse(line, irc.parseTag);
 		if(!ircMessage) {
-			return;
+			return false;
 		}
 		this.onIrcMessage(ircMessage);
+		return true;
 	}
 	onIrcMessage(ircMessage: IrcMessage) {
 		this.emit('ircMessage', ircMessage);

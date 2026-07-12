@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 
-import { AuthenticationError, Client, CommandTimeoutError, ConnectionClosedError } from '../dist/tmi.node.mjs';
+import { AuthenticationError, Client, CommandTimeoutError, ConnectionClosedError, ProtocolError } from '../dist/tmi.node.mjs';
 
 class FakeWebSocket {
 	static readonly CONNECTING = 0;
@@ -315,5 +315,19 @@ test('command acknowledgement timeout is typed and uses configured bounds', asyn
 		assert.equal(error.timeoutMs, 2);
 		return true;
 	});
+	client.close();
+});
+
+test('protocol handler failures are contained per line', () => {
+	const client = new Client();
+	const errors: Error[] = [];
+	client.on('error', error => errors.push(error));
+	client.connect();
+	const socket = FakeWebSocket.instances[0];
+	socket.emitMessage(':tmi.twitch.tv PONG tmi.twitch.tv\r\n:tmi.twitch.tv 376 justinfan :End of /MOTD command.\r\n');
+
+	assert.equal(errors.length, 1);
+	assert.ok(errors[0] instanceof ProtocolError);
+	assert.equal(client.state, 'ready');
 	client.close();
 });
