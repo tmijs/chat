@@ -36,6 +36,10 @@ function getUser(tags: irc.PRIVMSG.Tags | irc.USERNOTICE.Tags) {
 export interface ClientOptions {
 	token: TokenValue;
 	channels: string[];
+	/** Interval between client-originated IRC PING commands. Defaults to 15 seconds. */
+	pingIntervalMs: number;
+	/** Time to wait for PONG before reconnecting. Defaults to 10 seconds. */
+	pingTimeoutMs: number;
 	/**
 	 * Set the minimum delay between sending join method calls for channels queued with the Client options or after
 	 * reconnecting. Defaults to `500` milliseconds.
@@ -151,6 +155,12 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		if(opts?.joinDelayMs !== undefined) {
 			this.pendingChannelJoinDelayMs = opts.joinDelayMs;
 		}
+		if(opts?.pingIntervalMs !== undefined) {
+			this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1000;
+		}
+		if(opts?.pingTimeoutMs !== undefined) {
+			this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1000;
+		}
 	}
 	connect() {
 		if(this.isConnected()) {
@@ -234,6 +244,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		}
 	}
 	private closeSocket() {
+		this.stopKeepalive();
 		if(this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED) {
 			this.socket.close();
 		}
@@ -366,6 +377,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	}
 	private handlePONG(ircMessage: IrcMessage) {
 		clearTimeout(this.keepalive.pingTimeout);
+		this.keepalive.pingTimeout = undefined;
 		this.keepalive.lastPongReceivedAt = Date.now();
 		if(this.keepalive.lastPingSent === undefined) {
 			throw new Error('Received PONG without having sent a PING');
@@ -1104,6 +1116,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	}
 	private handle376(ircMessage: IrcMessage) {
 		this.identity.name = ircMessage.params[0];
+		this.startKeepalive();
 		this.emit('connect');
 		this.joinPendingChannels();
 	}
@@ -1185,11 +1198,25 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		return `tmi.js-${nonce}`;
 	}
 	private ping() {
+		if(this.keepalive.pingTimeout || !this.isConnected()) {
+			return;
+		}
 		this.keepalive.lastPingSent = Date.now();
 		this.sendIrc({ command: 'PING' });
 		this.keepalive.pingTimeout = setTimeout(() => {
 			this.requestReconnect('Ping timeout exceeded');
 		}, this.keepalive.pingTimeoutSeconds * 1000);
+	}
+	private startKeepalive() {
+		this.stopKeepalive();
+		this.keepalive.pingInterval = setInterval(() => this.ping(), this.keepalive.pingIntervalSeconds * 1000);
+		(this.keepalive.pingInterval as { unref?(): void; }).unref?.();
+	}
+	private stopKeepalive() {
+		clearInterval(this.keepalive.pingInterval);
+		clearTimeout(this.keepalive.pingTimeout);
+		this.keepalive.pingInterval = undefined;
+		this.keepalive.pingTimeout = undefined;
 	}
 	private async joinPendingChannels() {
 		for(const channel of this.channelsPendingJoin) {

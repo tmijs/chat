@@ -35,6 +35,10 @@ class FakeWebSocket {
 		this.readyState = FakeWebSocket.CLOSED;
 		this.onclose?.({ reason, code } as CloseEvent);
 	}
+
+	emitMessage(data: string) {
+		this.onmessage?.({ data } as MessageEvent<string>);
+	}
 }
 
 const originalWebSocket = globalThis.WebSocket;
@@ -117,4 +121,33 @@ test('ping timeout reconnect errors are emitted instead of becoming unhandled re
 
 	assert.equal(errors.length, 1);
 	assert.match(errors[0].message, /Reconnect cancelled/);
+});
+
+test('authenticated connections start one keepalive and PONG clears its timeout', async () => {
+	const client = new Client({ pingIntervalMs: 5, pingTimeoutMs: 20 });
+	client.connect();
+	const socket = FakeWebSocket.instances[0];
+	socket.emitMessage(':tmi.twitch.tv 376 justinfan :End of /MOTD command.\r\n');
+
+	await new Promise(resolve => setTimeout(resolve, 8));
+	assert.equal(socket.sent.filter(message => message.startsWith('PING')).length, 1);
+	socket.emitMessage(':tmi.twitch.tv PONG tmi.twitch.tv\r\n');
+	assert.equal(client.keepalive.pingTimeout, undefined);
+	client.close();
+});
+
+test('missing keepalive PONG requests reconnect and close stops keepalive', async () => {
+	const client = new Client({ pingIntervalMs: 1, pingTimeoutMs: 1 });
+	client.keepalive.reconnectAttempts = -100;
+	client.connect();
+	const socket = FakeWebSocket.instances[0];
+	const reconnects: unknown[] = [];
+	client.on('reconnecting', event => reconnects.push(event));
+	socket.emitMessage(':tmi.twitch.tv 376 justinfan :End of /MOTD command.\r\n');
+
+	await new Promise(resolve => setTimeout(resolve, 10));
+	assert.equal(reconnects.length, 1);
+	client.close();
+	assert.equal(client.keepalive.pingInterval, undefined);
+	assert.equal(client.keepalive.pingTimeout, undefined);
 });
