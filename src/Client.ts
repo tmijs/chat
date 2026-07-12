@@ -61,15 +61,27 @@ export interface ClientOptions {
 }
 
 export type ConnectionEvents = {
-	connect: void;
-	close: { reason: string; code: number; wasCloseCalled: boolean; };
+	connect: { generation: number; state: ConnectionState; connectedAt: number; };
+	close: { reason: string; code: number; wasCloseCalled: boolean; wasClean?: boolean; generation: number; state: ConnectionState; lastInboundAt?: number; };
 	socketError: Event;
-	reconnecting: { attempts: number; waitTime: number; reason: string; };
-	pong: void;
+	reconnecting: { attempts: number; waitTime: number; reason: string; generation: number; state: ConnectionState; scheduledAt: number; };
+	pong: { generation: number; latencyMs: number; receivedAt: number; };
 	stateChange: { previous: ConnectionState; current: ConnectionState; generation: number; };
 };
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'authenticating' | 'connected' | 'joining' | 'ready' | 'reconnecting' | 'closing';
+
+export interface ConnectionStatus {
+	readonly generation: number;
+	readonly state: ConnectionState;
+	readonly stateChangedAt: number;
+	readonly connectedAt?: number;
+	readonly lastInboundAt?: number;
+	readonly lastPingSentAt?: number;
+	readonly lastPongReceivedAt?: number;
+	readonly latencyMs?: number;
+	readonly reconnectAttempts: number;
+}
 
 export class ConnectionClosedError extends Error {
 	constructor(public readonly code: number, public readonly reason: string, public readonly generation: number) {
@@ -213,6 +225,9 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	private commandTimeoutMaxMs = 15_000;
 	private commandTimeoutMarginMs = 1_000;
 	private smoothedRttMs?: number;
+	private stateChangedAt = Date.now();
+	private connectedAt?: number;
+	private lastInboundAt?: number;
 	private pendingWaitCancellations = new Set<(error: ConnectionClosedError) => void>();
 	private terminalAuthenticationFailure = false;
 	constructor(opts?: Partial<ClientOptions>) {
@@ -251,6 +266,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		if(this.state === current) return;
 		const previous = this.state;
 		this.state = current;
+		this.stateChangedAt = Date.now();
 		this.emit('stateChange', { previous, current, generation: this.generation });
 		clearTimeout(this.reconnectStableTimer);
 		if(current === 'ready') {
@@ -259,6 +275,19 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			}, this.reconnectStableResetMs);
 			(this.reconnectStableTimer as { unref?(): void; }).unref?.();
 		}
+	}
+	get connectionStatus(): ConnectionStatus {
+		return Object.freeze({
+			generation: this.generation,
+			state: this.state,
+			stateChangedAt: this.stateChangedAt,
+			connectedAt: this.connectedAt,
+			lastInboundAt: this.lastInboundAt,
+			lastPingSentAt: this.keepalive.lastPingSent,
+			lastPongReceivedAt: this.keepalive.lastPongReceivedAt,
+			latencyMs: this.keepalive.latencyMs,
+			reconnectAttempts: this.keepalive.reconnectAttempts,
+		});
 	}
 	connect() {
 		if(this.isConnected()) {
@@ -357,7 +386,10 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		this.emit('reconnecting', {
 			attempts: this.keepalive.reconnectAttempts,
 			waitTime: reconnectWaitTime,
-			reason
+			reason,
+			generation: this.generation,
+			state: this.state,
+			scheduledAt: Date.now() + reconnectWaitTime,
 		});
 		try {
 			await promise;
@@ -402,6 +434,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		});
 	}
 	private onSocketMessage(event: MessageEvent<string>) {
+		this.lastInboundAt = Date.now();
 		event.data.trim().split('\r\n').forEach(line => {
 			try {
 				if(!this.onIrcLine(line)) {
@@ -426,7 +459,11 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		this.emit('close', {
 			reason: event.reason,
 			code: event.code,
-			wasCloseCalled: this.wasCloseCalled
+			wasCloseCalled: this.wasCloseCalled,
+			wasClean: event.wasClean,
+			generation: this.generation,
+			state: this.state,
+			lastInboundAt: this.lastInboundAt,
 		});
 	}
 	private cancelPendingWaits(error: ConnectionClosedError) {
@@ -567,7 +604,11 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		this.smoothedRttMs = this.smoothedRttMs === undefined
 			? this.keepalive.latencyMs
 			: this.smoothedRttMs * 0.8 + this.keepalive.latencyMs * 0.2;
-		this.emit('pong');
+		this.emit('pong', {
+			generation: this.generation,
+			latencyMs: this.keepalive.latencyMs,
+			receivedAt: this.keepalive.lastPongReceivedAt,
+		});
 	}
 	private handlePRIVMSG({ tags, prefix, channel: channelString, params }: irc.PRIVMSG.IrcMessage) {
 		type E = Message.Event;
@@ -1305,9 +1346,10 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	private handle376(ircMessage: IrcMessage) {
 		clearTimeout(this.authenticationTimeout);
 		this.identity.name = ircMessage.params[0];
+		this.connectedAt = Date.now();
 		this.setState('connected');
 		this.startKeepalive();
-		this.emit('connect');
+		this.emit('connect', { generation: this.generation, state: this.state, connectedAt: this.connectedAt });
 		this.joinPendingChannels();
 	}
 

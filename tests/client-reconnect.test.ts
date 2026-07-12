@@ -331,3 +331,21 @@ test('protocol handler failures are contained per line', () => {
 	assert.equal(client.state, 'ready');
 	client.close();
 });
+
+test('half-open connection recovers to ready with diagnostic generation change', async () => {
+	const client = new Client({ pingIntervalMs: 1, pingTimeoutMs: 1 });
+	client.keepalive.reconnectAttempts = -100;
+	client.on('error', () => {});
+	client.connect();
+	FakeWebSocket.instances[0].emitMessage(':tmi.twitch.tv 376 justinfan :End of /MOTD command.\r\n');
+	const initialGeneration = client.connectionStatus.generation;
+
+	while(!FakeWebSocket.instances[1]) await new Promise(resolve => setTimeout(resolve, 1));
+	FakeWebSocket.instances[1].emitMessage(':tmi.twitch.tv 376 justinfan :End of /MOTD command.\r\n');
+	await client.waitUntilReady();
+
+	assert.equal(client.connectionStatus.state, 'ready');
+	assert.ok(client.connectionStatus.generation > initialGeneration);
+	assert.ok(client.connectionStatus.connectedAt);
+	client.close();
+});
