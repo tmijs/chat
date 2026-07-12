@@ -44,6 +44,11 @@ export interface ClientOptions {
 	tokenTimeoutMs: number;
 	authenticationTimeoutMs: number;
 	joinTimeoutMs: number;
+	reconnectBaseDelayMs: number;
+	reconnectMultiplier: number;
+	reconnectMaxDelayMs: number;
+	reconnectStableResetMs: number;
+	random: () => number;
 	/**
 	 * Set the minimum delay between sending join method calls for channels queued with the Client options or after
 	 * reconnecting. Defaults to `500` milliseconds.
@@ -172,6 +177,12 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	private socketOpenTimeoutMs = 15_000;
 	private authenticationTimeoutMs = 15_000;
 	private joinTimeoutMs = 15_000;
+	private reconnectBaseDelayMs = 1_000;
+	private reconnectMultiplier = 1.23;
+	private reconnectMaxDelayMs = 60_000;
+	private reconnectStableResetMs = 30_000;
+	private random = Math.random;
+	private reconnectStableTimer?: ReturnType<typeof setTimeout>;
 	private pendingWaitCancellations = new Set<(error: ConnectionClosedError) => void>();
 	private terminalAuthenticationFailure = false;
 	constructor(opts?: Partial<ClientOptions>) {
@@ -196,12 +207,24 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs;
 		this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs;
 		this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs;
+		this.reconnectBaseDelayMs = opts?.reconnectBaseDelayMs ?? this.reconnectBaseDelayMs;
+		this.reconnectMultiplier = opts?.reconnectMultiplier ?? this.reconnectMultiplier;
+		this.reconnectMaxDelayMs = opts?.reconnectMaxDelayMs ?? this.reconnectMaxDelayMs;
+		this.reconnectStableResetMs = opts?.reconnectStableResetMs ?? this.reconnectStableResetMs;
+		this.random = opts?.random ?? this.random;
 	}
 	private setState(current: ConnectionState) {
 		if(this.state === current) return;
 		const previous = this.state;
 		this.state = current;
 		this.emit('stateChange', { previous, current, generation: this.generation });
+		clearTimeout(this.reconnectStableTimer);
+		if(current === 'ready') {
+			this.reconnectStableTimer = setTimeout(() => {
+				if(this.state === 'ready') this.keepalive.reconnectAttempts = 0;
+			}, this.reconnectStableResetMs);
+			(this.reconnectStableTimer as { unref?(): void; }).unref?.();
+		}
 	}
 	connect() {
 		if(this.isConnected()) {
@@ -262,7 +285,11 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		}
 		this.closeSocket();
 		this.setState('reconnecting');
-		const reconnectWaitTime = Math.min(1000 * 1.23 ** this.keepalive.reconnectAttempts++, 60_000);
+		const exponentialDelay = Math.min(
+			this.reconnectBaseDelayMs * this.reconnectMultiplier ** this.keepalive.reconnectAttempts++,
+			this.reconnectMaxDelayMs,
+		);
+		const reconnectWaitTime = exponentialDelay / 2 + this.random() * exponentialDelay / 2;
 		let hasSettled = false;
 		let resolve: () => void;
 		let reject: (reason: any) => void;
@@ -330,6 +357,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		this.stopKeepalive();
 		clearTimeout(this.socketOpenTimeout);
 		clearTimeout(this.authenticationTimeout);
+		clearTimeout(this.reconnectStableTimer);
 		if(this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED) {
 			this.socket.close();
 		}
@@ -363,7 +391,6 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	private async onSocketOpen(socket: WebSocket, event: Event) {
 		clearTimeout(this.socketOpenTimeout);
 		this.setState('authenticating');
-		this.keepalive.reconnectAttempts = 0;
 		// "schmoopiie" is the default anonymous token historically. It is the name of the original tmi.js author.
 		let token = 'schmoopiie';
 		let isAnon = this.identity.isAnonymous();

@@ -276,3 +276,27 @@ test('reconnect resolves only after IRC authentication and readiness can be awai
 	await client.waitUntilReady();
 	client.close();
 });
+
+test('reconnect backoff applies equal jitter and remains cancellable', async () => {
+	const client = new Client({ random: () => 0 });
+	client.connect();
+	let waitTime = 0;
+	client.on('reconnecting', event => {
+		waitTime = event.waitTime;
+		client.close();
+	});
+
+	await assert.rejects(client.reconnect('jitter test'), /Reconnect cancelled/);
+	assert.equal(waitTime, 500);
+});
+
+test('reconnect attempts reset only after stable readiness', async () => {
+	const client = new Client({ reconnectStableResetMs: 1 });
+	client.keepalive.reconnectAttempts = 4;
+	client.connect();
+	FakeWebSocket.instances[0].emitMessage(':tmi.twitch.tv 376 justinfan :End of /MOTD command.\r\n');
+	assert.equal(client.keepalive.reconnectAttempts, 4);
+	await new Promise(resolve => setTimeout(resolve, 5));
+	assert.equal(client.keepalive.reconnectAttempts, 0);
+	client.close();
+});
