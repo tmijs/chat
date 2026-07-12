@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 
-import { AuthenticationError, Client, ConnectionClosedError } from '../dist/tmi.node.mjs';
+import { AuthenticationError, Client, CommandTimeoutError, ConnectionClosedError } from '../dist/tmi.node.mjs';
 
 class FakeWebSocket {
 	static readonly CONNECTING = 0;
@@ -298,5 +298,22 @@ test('reconnect attempts reset only after stable readiness', async () => {
 	assert.equal(client.keepalive.reconnectAttempts, 4);
 	await new Promise(resolve => setTimeout(resolve, 5));
 	assert.equal(client.keepalive.reconnectAttempts, 0);
+	client.close();
+});
+
+test('command acknowledgement timeout is typed and uses configured bounds', async () => {
+	const client = new Client({
+		commandTimeoutDefaultMs: 2,
+		commandTimeoutMinMs: 1,
+		commandTimeoutMaxMs: 10,
+	});
+	client.connect();
+	await assert.rejects(client.say('#channel', 'hello'), error => {
+		assert.ok(error instanceof CommandTimeoutError);
+		assert.equal(error.command, 'USERSTATE');
+		assert.equal(error.channel, '#channel');
+		assert.equal(error.timeoutMs, 2);
+		return true;
+	});
 	client.close();
 });

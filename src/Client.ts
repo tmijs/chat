@@ -49,6 +49,10 @@ export interface ClientOptions {
 	reconnectMaxDelayMs: number;
 	reconnectStableResetMs: number;
 	random: () => number;
+	commandTimeoutDefaultMs: number;
+	commandTimeoutMinMs: number;
+	commandTimeoutMaxMs: number;
+	commandTimeoutMarginMs: number;
 	/**
 	 * Set the minimum delay between sending join method calls for channels queued with the Client options or after
 	 * reconnecting. Defaults to `500` milliseconds.
@@ -78,6 +82,18 @@ export class AuthenticationError extends Error {
 	constructor(message: string, public readonly transient: boolean, options?: ErrorOptions) {
 		super(message, options);
 		this.name = 'AuthenticationError';
+	}
+}
+
+export class CommandTimeoutError extends Error {
+	constructor(
+		public readonly command: string,
+		public readonly channel: string | undefined,
+		public readonly generation: number,
+		public readonly timeoutMs: number,
+	) {
+		super(`Did not receive command in time (Command: ${command}, Waited: ${timeoutMs}ms)`);
+		this.name = 'CommandTimeoutError';
 	}
 }
 
@@ -183,6 +199,11 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	private reconnectStableResetMs = 30_000;
 	private random = Math.random;
 	private reconnectStableTimer?: ReturnType<typeof setTimeout>;
+	private commandTimeoutDefaultMs = 5_000;
+	private commandTimeoutMinMs = 3_000;
+	private commandTimeoutMaxMs = 15_000;
+	private commandTimeoutMarginMs = 1_000;
+	private smoothedRttMs?: number;
 	private pendingWaitCancellations = new Set<(error: ConnectionClosedError) => void>();
 	private terminalAuthenticationFailure = false;
 	constructor(opts?: Partial<ClientOptions>) {
@@ -212,6 +233,10 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		this.reconnectMaxDelayMs = opts?.reconnectMaxDelayMs ?? this.reconnectMaxDelayMs;
 		this.reconnectStableResetMs = opts?.reconnectStableResetMs ?? this.reconnectStableResetMs;
 		this.random = opts?.random ?? this.random;
+		this.commandTimeoutDefaultMs = opts?.commandTimeoutDefaultMs ?? this.commandTimeoutDefaultMs;
+		this.commandTimeoutMinMs = opts?.commandTimeoutMinMs ?? this.commandTimeoutMinMs;
+		this.commandTimeoutMaxMs = opts?.commandTimeoutMaxMs ?? this.commandTimeoutMaxMs;
+		this.commandTimeoutMarginMs = opts?.commandTimeoutMarginMs ?? this.commandTimeoutMarginMs;
 	}
 	private setState(current: ConnectionState) {
 		if(this.state === current) return;
@@ -519,6 +544,9 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			throw new Error('Received PONG without having sent a PING');
 		}
 		this.keepalive.latencyMs = this.keepalive.lastPongReceivedAt - this.keepalive.lastPingSent;
+		this.smoothedRttMs = this.smoothedRttMs === undefined
+			? this.keepalive.latencyMs
+			: this.smoothedRttMs * 0.8 + this.keepalive.latencyMs * 0.2;
 		this.emit('pong');
 	}
 	private handlePRIVMSG({ tags, prefix, channel: channelString, params }: irc.PRIVMSG.IrcMessage) {
@@ -1387,7 +1415,13 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		return new Promise<IrcMessage>((resolve, reject) => {
 			const generation = this.generation;
 			const failOnDrop = opts?.failOnDrop ?? true;
-			const timeoutMs = opts?.timeoutMs ?? Math.max(1000, Math.min(this.keepalive.maxWaitTimeoutMs, (this.keepalive.latencyMs ?? 500) * 2));
+			const adaptiveTimeout = this.smoothedRttMs === undefined
+				? this.commandTimeoutDefaultMs
+				: this.smoothedRttMs * 2 + this.commandTimeoutMarginMs;
+			const timeoutMs = opts?.timeoutMs ?? Math.max(
+				this.commandTimeoutMinMs,
+				Math.min(this.commandTimeoutMaxMs, adaptiveTimeout),
+			);
 			const channelHint = opts?.channelHint;
 			const commandListener = (ircMessage: IrcMessage) => {
 				if(
@@ -1422,10 +1456,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			};
 			const timeout = setTimeout(() => {
 				stop();
-				const err = new Error(
-					`Did not receive command in time (Command: ${command}, Waited: ${timeoutMs}ms)`,
-					{ cause: command }
-				);
+				const err = new CommandTimeoutError(command, channelHint, generation, timeoutMs);
 				reject(err);
 			}, timeoutMs);
 			// Support unreferencing Node.js timeouts:
