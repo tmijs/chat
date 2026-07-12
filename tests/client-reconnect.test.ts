@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 
-import { Client, ConnectionClosedError } from '../dist/tmi.node.mjs';
+import { AuthenticationError, Client, ConnectionClosedError } from '../dist/tmi.node.mjs';
 
 class FakeWebSocket {
 	static readonly CONNECTING = 0;
@@ -221,5 +221,36 @@ test('late token resolution from a stale socket cannot authenticate its replacem
 	await new Promise(resolve => setTimeout(resolve, 0));
 
 	assert.deepEqual(replacement.sent, []);
+	client.close();
+});
+
+test('invalid credentials emit AuthenticationError without automatic reconnect', async () => {
+	const client = new Client();
+	const errors: Error[] = [];
+	const reconnects: unknown[] = [];
+	client.on('error', error => errors.push(error));
+	client.on('reconnecting', event => reconnects.push(event));
+	client.connect();
+	const socket = FakeWebSocket.instances[0];
+	socket.emitMessage(':tmi.twitch.tv NOTICE * :Login authentication failed\r\n');
+	socket.emitClose('authentication failed', 1000);
+
+	assert.equal(errors.length, 1);
+	assert.ok(errors[0] instanceof AuthenticationError);
+	assert.equal((errors[0] as AuthenticationError).transient, false);
+	assert.equal(reconnects.length, 0);
+});
+
+test('token provider failures emit transient AuthenticationError and recover', async () => {
+	const client = new Client({ token: async () => { throw new Error('provider unavailable'); } });
+	client.keepalive.reconnectAttempts = -100;
+	const errors: Error[] = [];
+	client.on('error', error => errors.push(error));
+	client.connect();
+	FakeWebSocket.instances[0].emitOpen();
+	await new Promise(resolve => setTimeout(resolve, 10));
+
+	assert.ok(errors[0] instanceof AuthenticationError);
+	assert.equal((errors[0] as AuthenticationError).transient, true);
 	client.close();
 });

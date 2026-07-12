@@ -69,6 +69,13 @@ export class ConnectionClosedError extends Error {
 	}
 }
 
+export class AuthenticationError extends Error {
+	constructor(message: string, public readonly transient: boolean, options?: ErrorOptions) {
+		super(message, options);
+		this.name = 'AuthenticationError';
+	}
+}
+
 export type OtherEvents = {
 	ircMessage: [ ircMessage: IrcMessage ];
 	error: [ error: Error ];
@@ -166,6 +173,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	private authenticationTimeoutMs = 15_000;
 	private joinTimeoutMs = 15_000;
 	private pendingWaitCancellations = new Set<(error: ConnectionClosedError) => void>();
+	private terminalAuthenticationFailure = false;
 	constructor(opts?: Partial<ClientOptions>) {
 		super();
 		this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => {
@@ -200,6 +208,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			throw new Error('Client is already connected');
 		}
 		this.wasCloseCalled = false;
+		this.terminalAuthenticationFailure = false;
 		this.didConnectAnonymously = undefined;
 		this.generation++;
 		this.setState('connecting');
@@ -215,7 +224,10 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			if(this.socket === socket) {
 				void this.onSocketOpen(socket, e).catch(error => {
 					if(this.socket === socket) {
-						this.emit('error', error as Error);
+						const authenticationError = error instanceof AuthenticationError
+							? error
+							: new AuthenticationError('Failed to obtain an IRC authentication token', true, { cause: error });
+						this.emit('error', authenticationError);
 						this.requestReconnect('Connection setup failed');
 					}
 				});
@@ -315,7 +327,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		this.clearChannels();
 		this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation));
 		if(this.wasCloseCalled) this.setState('disconnected');
-		if(!this.wasCloseCalled && !this.keepalive.cancelReconnect) {
+		if(!this.wasCloseCalled && !this.terminalAuthenticationFailure && !this.keepalive.cancelReconnect) {
 			this.requestReconnect('Socket was closed unexpectedly');
 		}
 		this.emit('close', {
@@ -335,7 +347,11 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		let token = 'schmoopiie';
 		let isAnon = this.identity.isAnonymous();
 		if(!isAnon) {
-			const tokenValue = await this.withTimeout(this.identity.getToken(), this.tokenTimeoutMs, 'Token resolution timeout exceeded');
+			const tokenValue = await this.withTimeout(
+				this.identity.getToken(),
+				this.tokenTimeoutMs,
+				new AuthenticationError('IRC authentication token resolution timed out', true),
+			);
 			if(this.socket !== socket) return;
 			// If the string is empty or possibly nullish, fallback to being anonymous.
 			if(tokenValue) {
@@ -355,9 +371,9 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		}, this.authenticationTimeoutMs);
 		(this.authenticationTimeout as { unref?(): void; }).unref?.();
 	}
-	private withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string) {
+	private withTimeout<T>(promise: Promise<T>, timeoutMs: number, error: Error) {
 		return new Promise<T>((resolve, reject) => {
-			const timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+			const timeout = setTimeout(() => reject(error), timeoutMs);
 			(timeout as { unref?(): void; }).unref?.();
 			promise.then(value => { clearTimeout(timeout); resolve(value); }, error => { clearTimeout(timeout); reject(error); });
 		});
@@ -1024,15 +1040,19 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		const { msgId } = tags;
 		if(!msgId) {
 			const message = params[1];
-			this.close();
 			switch(message) {
 				case 'Login authentication failed':
 					// ':tmi.twitch.tv NOTICE * :Login authentication failed'
+					this.terminalAuthenticationFailure = true;
+					this.emit('error', new AuthenticationError(message, false));
+					this.closeSocket();
 					break;
 				case 'Improperly formatted auth':
 					// ':tmi.twitch.tv NOTICE * :Improperly formatted auth'
-					const error = new Error(`Catatrophic error: ${message}`);
+					this.terminalAuthenticationFailure = true;
+					const error = new AuthenticationError(message, false);
 					this.emit('error', error);
+					this.closeSocket();
 					break;
 			}
 			return;
