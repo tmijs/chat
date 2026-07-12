@@ -62,6 +62,13 @@ export type ConnectionEvents = {
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'authenticating' | 'connected' | 'joining' | 'ready' | 'reconnecting' | 'closing';
 
+export class ConnectionClosedError extends Error {
+	constructor(public readonly code: number, public readonly reason: string, public readonly generation: number) {
+		super(`Connection closed${reason ? `: ${reason}` : ''} (code ${code})`);
+		this.name = 'ConnectionClosedError';
+	}
+}
+
 export type OtherEvents = {
 	ircMessage: [ ircMessage: IrcMessage ];
 	error: [ error: Error ];
@@ -158,6 +165,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	private socketOpenTimeoutMs = 15_000;
 	private authenticationTimeoutMs = 15_000;
 	private joinTimeoutMs = 15_000;
+	private pendingWaitCancellations = new Set<(error: ConnectionClosedError) => void>();
 	constructor(opts?: Partial<ClientOptions>) {
 		super();
 		this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => {
@@ -298,6 +306,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		clearInterval(this.keepalive.pingInterval);
 		clearTimeout(this.keepalive.pingTimeout);
 		this.clearChannels();
+		this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation));
 		if(this.wasCloseCalled) this.setState('disconnected');
 		if(!this.wasCloseCalled && !this.keepalive.cancelReconnect) {
 			this.requestReconnect('Socket was closed unexpectedly');
@@ -307,6 +316,9 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			code: event.code,
 			wasCloseCalled: this.wasCloseCalled
 		});
+	}
+	private cancelPendingWaits(error: ConnectionClosedError) {
+		for(const cancel of [...this.pendingWaitCancellations]) cancel(error);
 	}
 	private async onSocketOpen(event: Event) {
 		clearTimeout(this.socketOpenTimeout);
@@ -1296,6 +1308,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		}
 	) {
 		return new Promise<IrcMessage>((resolve, reject) => {
+			const generation = this.generation;
 			const failOnDrop = opts?.failOnDrop ?? true;
 			const timeoutMs = opts?.timeoutMs ?? Math.max(1000, Math.min(this.keepalive.maxWaitTimeoutMs, (this.keepalive.latencyMs ?? 500) * 2));
 			const channelHint = opts?.channelHint;
@@ -1322,6 +1335,13 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 				if(failOnDrop) {
 					this.off('messageDropped', dropListener);
 				}
+				this.pendingWaitCancellations.delete(cancelOnClose);
+			};
+			const cancelOnClose = (error: ConnectionClosedError) => {
+				if(error.generation !== generation) return;
+				stop();
+				clearTimeout(timeout);
+				reject(error);
 			};
 			const timeout = setTimeout(() => {
 				stop();
@@ -1336,6 +1356,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 				(timeout as { unref?(): void; }).unref?.();
 			}
 			this.on('ircMessage', commandListener);
+			this.pendingWaitCancellations.add(cancelOnClose);
 			if(failOnDrop) {
 				this.on('messageDropped', dropListener);
 			}

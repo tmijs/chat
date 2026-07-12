@@ -1,5 +1,5 @@
 import { Client } from './Client';
-export { Client } from './Client';
+export { Client, ConnectionClosedError } from './Client';
 export type * from './Client';
 import { parseTag } from './irc';
 export * from './irc';

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
 
-import { Client } from '../dist/tmi.node.mjs';
+import { Client, ConnectionClosedError } from '../dist/tmi.node.mjs';
 
 class FakeWebSocket {
 	static readonly CONNECTING = 0;
@@ -186,4 +186,21 @@ test('authentication deadline enters reconnect recovery', async () => {
 	assert.ok(states.includes('reconnecting'));
 	client.close();
 	await new Promise(resolve => setTimeout(resolve, 0));
+});
+
+test('pending command waits reject immediately when their connection closes', async () => {
+	const client = new Client();
+	client.on('error', () => {});
+	client.connect();
+	const socket = FakeWebSocket.instances[0];
+	const pendingSend = client.say('#channel', 'hello');
+
+	socket.emitClose('network lost', 1006);
+	await assert.rejects(pendingSend, error => {
+		assert.ok(error instanceof ConnectionClosedError);
+		assert.equal(error.code, 1006);
+		assert.equal(error.reason, 'network lost');
+		return true;
+	});
+	client.close();
 });
