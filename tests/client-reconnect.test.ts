@@ -39,6 +39,11 @@ class FakeWebSocket {
 	emitMessage(data: string) {
 		this.onmessage?.({ data } as MessageEvent<string>);
 	}
+
+	emitOpen() {
+		this.readyState = FakeWebSocket.OPEN;
+		this.onopen?.({} as Event);
+	}
 }
 
 const originalWebSocket = globalThis.WebSocket;
@@ -150,4 +155,35 @@ test('missing keepalive PONG requests reconnect and close stops keepalive', asyn
 	client.close();
 	assert.equal(client.keepalive.pingInterval, undefined);
 	assert.equal(client.keepalive.pingTimeout, undefined);
+});
+
+test('connection lifecycle reports bounded authentication states', async () => {
+	const client = new Client({ authenticationTimeoutMs: 50 });
+	const states: string[] = [];
+	client.on('stateChange', event => states.push(event.current));
+	client.connect();
+	const socket = FakeWebSocket.instances[0];
+	socket.emitOpen();
+	await new Promise(resolve => setTimeout(resolve, 0));
+	socket.emitMessage(':tmi.twitch.tv 376 justinfan :End of /MOTD command.\r\n');
+	await new Promise(resolve => setTimeout(resolve, 0));
+
+	assert.deepEqual(states.slice(0, 4), ['connecting', 'authenticating', 'connected', 'ready']);
+	client.close();
+	assert.equal(client.state, 'closing');
+});
+
+test('authentication deadline enters reconnect recovery', async () => {
+	const client = createFastClient();
+	(client as unknown as { authenticationTimeoutMs: number }).authenticationTimeoutMs = 1;
+	const states: string[] = [];
+	client.on('error', () => {});
+	client.on('stateChange', event => states.push(event.current));
+	client.connect();
+	FakeWebSocket.instances[0].emitOpen();
+	await new Promise(resolve => setTimeout(resolve, 10));
+
+	assert.ok(states.includes('reconnecting'));
+	client.close();
+	await new Promise(resolve => setTimeout(resolve, 0));
 });
