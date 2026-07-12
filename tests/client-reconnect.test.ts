@@ -63,6 +63,11 @@ function createFastClient() {
 	return client;
 }
 
+async function authenticateNextSocket(index: number) {
+	while(!FakeWebSocket.instances[index]) await new Promise(resolve => setTimeout(resolve, 0));
+	FakeWebSocket.instances[index].emitMessage(':tmi.twitch.tv 376 justinfan :End of /MOTD command.\r\n');
+}
+
 test('concurrent reconnect requests share one operation', async () => {
 	const client = createFastClient();
 	client.connect();
@@ -73,7 +78,7 @@ test('concurrent reconnect requests share one operation', async () => {
 	const second = client.reconnect('second request');
 
 	assert.strictEqual(second, first);
-	await first;
+	await Promise.all([first, authenticateNextSocket(1)]);
 	assert.equal(reconnectEvents.length, 1);
 	assert.equal(FakeWebSocket.instances.length, 2);
 });
@@ -103,7 +108,7 @@ test('a stale socket close event does not reconnect the replacement socket', asy
 	client.connect();
 	const staleSocket = FakeWebSocket.instances[0];
 
-	await client.reconnect('replace socket');
+	await Promise.all([client.reconnect('replace socket'), authenticateNextSocket(1)]);
 	assert.equal(FakeWebSocket.instances.length, 2);
 
 	staleSocket.emitClose('late close');
@@ -144,6 +149,7 @@ test('authenticated connections start one keepalive and PONG clears its timeout'
 test('missing keepalive PONG requests reconnect and close stops keepalive', async () => {
 	const client = new Client({ pingIntervalMs: 1, pingTimeoutMs: 1 });
 	client.keepalive.reconnectAttempts = -100;
+	client.on('error', () => {});
 	client.connect();
 	const socket = FakeWebSocket.instances[0];
 	const reconnects: unknown[] = [];
@@ -215,7 +221,9 @@ test('late token resolution from a stale socket cannot authenticate its replacem
 	const staleSocket = FakeWebSocket.instances[0];
 	staleSocket.emitOpen();
 
-	await client.reconnect('replace while token is pending');
+	const reconnect = client.reconnect('replace while token is pending');
+	await authenticateNextSocket(1);
+	await reconnect;
 	const replacement = FakeWebSocket.instances[1];
 	resolveToken('secret');
 	await new Promise(resolve => setTimeout(resolve, 0));
@@ -252,5 +260,19 @@ test('token provider failures emit transient AuthenticationError and recover', a
 
 	assert.ok(errors[0] instanceof AuthenticationError);
 	assert.equal((errors[0] as AuthenticationError).transient, true);
+	client.close();
+});
+
+test('reconnect resolves only after IRC authentication and readiness can be awaited', async () => {
+	const client = createFastClient();
+	client.connect();
+	let settled = false;
+	const reconnect = client.reconnect('test semantics').then(() => { settled = true; });
+	while(!FakeWebSocket.instances[1]) await new Promise(resolve => setTimeout(resolve, 0));
+	assert.equal(settled, false);
+	FakeWebSocket.instances[1].emitMessage(':tmi.twitch.tv 376 justinfan :End of /MOTD command.\r\n');
+	await reconnect;
+	assert.equal(settled, true);
+	await client.waitUntilReady();
 	client.close();
 });

@@ -281,12 +281,16 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			}
 		};
 		this.keepalive.reconnectTimeout = setTimeout(() => {
-			this.keepalive.cancelReconnect = undefined;
 			this.keepalive.reconnectTimeout = undefined;
 			if(!hasSettled) {
-				hasSettled = true;
 				this.connect();
-				resolve();
+				void this.waitForState('connected').then(() => {
+					if(!hasSettled) {
+						hasSettled = true;
+						this.keepalive.cancelReconnect = undefined;
+						resolve();
+					}
+				}, reject);
 			}
 		}, reconnectWaitTime);
 		this.emit('reconnecting', {
@@ -304,6 +308,23 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			this.keepalive.reconnectTimeout = undefined;
 			throw err;
 		}
+	}
+	private waitForState(target: ConnectionState) {
+		if(this.state === target || (target === 'connected' && (this.state === 'joining' || this.state === 'ready'))) {
+			return Promise.resolve();
+		}
+		return new Promise<void>(resolve => {
+			const listener = ({ current }: { current: ConnectionState; }) => {
+				if(current === target || (target === 'connected' && (current === 'joining' || current === 'ready'))) {
+					this.off('stateChange', listener);
+					resolve();
+				}
+			};
+			this.on('stateChange', listener);
+		});
+	}
+	waitUntilReady() {
+		return this.waitForState('ready');
 	}
 	private closeSocket() {
 		this.stopKeepalive();
