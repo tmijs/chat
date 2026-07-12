@@ -204,3 +204,22 @@ test('pending command waits reject immediately when their connection closes', as
 	});
 	client.close();
 });
+
+test('late token resolution from a stale socket cannot authenticate its replacement', async () => {
+	let resolveToken!: (token: string) => void;
+	const token = new Promise<string>(resolve => { resolveToken = resolve; });
+	const client = new Client({ token: () => token });
+	client.keepalive.reconnectAttempts = -100;
+	client.on('error', () => {});
+	client.connect();
+	const staleSocket = FakeWebSocket.instances[0];
+	staleSocket.emitOpen();
+
+	await client.reconnect('replace while token is pending');
+	const replacement = FakeWebSocket.instances[1];
+	resolveToken('secret');
+	await new Promise(resolve => setTimeout(resolve, 0));
+
+	assert.deepEqual(replacement.sent, []);
+	client.close();
+});

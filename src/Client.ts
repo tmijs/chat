@@ -212,7 +212,14 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			if(this.socket === socket) this.onSocketClose(e);
 		};
 		socket.onopen = e => {
-			if(this.socket === socket) this.onSocketOpen(e);
+			if(this.socket === socket) {
+				void this.onSocketOpen(socket, e).catch(error => {
+					if(this.socket === socket) {
+						this.emit('error', error as Error);
+						this.requestReconnect('Connection setup failed');
+					}
+				});
+			}
 		};
 		socket.onerror = e => {
 			if(this.socket === socket) this.onSocketError(e);
@@ -320,7 +327,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	private cancelPendingWaits(error: ConnectionClosedError) {
 		for(const cancel of [...this.pendingWaitCancellations]) cancel(error);
 	}
-	private async onSocketOpen(event: Event) {
+	private async onSocketOpen(socket: WebSocket, event: Event) {
 		clearTimeout(this.socketOpenTimeout);
 		this.setState('authenticating');
 		this.keepalive.reconnectAttempts = 0;
@@ -329,6 +336,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		let isAnon = this.identity.isAnonymous();
 		if(!isAnon) {
 			const tokenValue = await this.withTimeout(this.identity.getToken(), this.tokenTimeoutMs, 'Token resolution timeout exceeded');
+			if(this.socket !== socket) return;
 			// If the string is empty or possibly nullish, fallback to being anonymous.
 			if(tokenValue) {
 				token = `oauth:${tokenValue}`;
@@ -337,6 +345,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 				isAnon = true;
 			}
 		}
+		if(this.socket !== socket) return;
 		this.didConnectAnonymously = isAnon;
 		this.sendIrc({ command: 'CAP REQ', params: [ 'twitch.tv/commands', 'twitch.tv/tags' ] });
 		this.sendIrc({ command: 'PASS', params: [ token ] });
