@@ -36,6 +36,23 @@ function getUser(tags: irc.PRIVMSG.Tags | irc.USERNOTICE.Tags) {
 export interface ClientOptions {
 	token: TokenValue;
 	channels: string[];
+	/** Interval between client-originated IRC PING commands. Defaults to 15 seconds. */
+	pingIntervalMs: number;
+	/** Time to wait for PONG before reconnecting. Defaults to 10 seconds. */
+	pingTimeoutMs: number;
+	socketOpenTimeoutMs: number;
+	tokenTimeoutMs: number;
+	authenticationTimeoutMs: number;
+	joinTimeoutMs: number;
+	reconnectBaseDelayMs: number;
+	reconnectMultiplier: number;
+	reconnectMaxDelayMs: number;
+	reconnectStableResetMs: number;
+	random: () => number;
+	commandTimeoutDefaultMs: number;
+	commandTimeoutMinMs: number;
+	commandTimeoutMaxMs: number;
+	commandTimeoutMarginMs: number;
 	/**
 	 * Set the minimum delay between sending join method calls for channels queued with the Client options or after
 	 * reconnecting. Defaults to `500` milliseconds.
@@ -44,12 +61,62 @@ export interface ClientOptions {
 }
 
 export type ConnectionEvents = {
-	connect: void;
-	close: { reason: string; code: number; wasCloseCalled: boolean; };
+	connect: { generation: number; state: ConnectionState; connectedAt: number; };
+	close: { reason: string; code: number; wasCloseCalled: boolean; wasClean?: boolean; generation: number; state: ConnectionState; lastInboundAt?: number; };
 	socketError: Event;
-	reconnecting: { attempts: number; waitTime: number; reason: string; };
-	pong: void;
+	reconnecting: { attempts: number; waitTime: number; reason: string; generation: number; state: ConnectionState; scheduledAt: number; };
+	pong: { generation: number; latencyMs: number; receivedAt: number; };
+	stateChange: { previous: ConnectionState; current: ConnectionState; generation: number; };
 };
+
+export type ConnectionState = 'disconnected' | 'connecting' | 'authenticating' | 'connected' | 'joining' | 'ready' | 'reconnecting' | 'closing';
+
+export interface ConnectionStatus {
+	readonly generation: number;
+	readonly state: ConnectionState;
+	readonly stateChangedAt: number;
+	readonly connectedAt?: number;
+	readonly lastInboundAt?: number;
+	readonly lastPingSentAt?: number;
+	readonly lastPongReceivedAt?: number;
+	readonly latencyMs?: number;
+	readonly reconnectAttempts: number;
+}
+
+export class ConnectionClosedError extends Error {
+	constructor(public readonly code: number, public readonly reason: string, public readonly generation: number) {
+		super(`Connection closed${reason ? `: ${reason}` : ''} (code ${code})`);
+		this.name = 'ConnectionClosedError';
+	}
+}
+
+export class AuthenticationError extends Error {
+	constructor(message: string, public readonly transient: boolean, options?: ErrorOptions) {
+		super(message, options);
+		this.name = 'AuthenticationError';
+	}
+}
+
+export class CommandTimeoutError extends Error {
+	constructor(
+		public readonly command: string,
+		public readonly channel: string | undefined,
+		public readonly generation: number,
+		public readonly timeoutMs: number,
+	) {
+		super(`Did not receive command in time (Command: ${command}, Waited: ${timeoutMs}ms)`);
+		this.name = 'CommandTimeoutError';
+	}
+}
+
+export class ProtocolError extends Error {
+	readonly line: string;
+	constructor(message: string, line: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = 'ProtocolError';
+		this.line = line.slice(0, 200);
+	}
+}
 
 export type OtherEvents = {
 	ircMessage: [ ircMessage: IrcMessage ];
@@ -138,6 +205,32 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	identity = new Identity();
 	didConnectAnonymously?: boolean;
 	wasCloseCalled = false;
+	private reconnectPromise?: Promise<void>;
+	private failAttempt?: (reason: string) => void;
+	state: ConnectionState = 'disconnected';
+	private generation = 0;
+	private socketOpenTimeout?: ReturnType<typeof setTimeout>;
+	private authenticationTimeout?: ReturnType<typeof setTimeout>;
+	private tokenTimeoutMs = 15_000;
+	private socketOpenTimeoutMs = 15_000;
+	private authenticationTimeoutMs = 15_000;
+	private joinTimeoutMs = 15_000;
+	private reconnectBaseDelayMs = 1_000;
+	private reconnectMultiplier = 1.23;
+	private reconnectMaxDelayMs = 60_000;
+	private reconnectStableResetMs = 30_000;
+	private random = Math.random;
+	private reconnectStableTimer?: ReturnType<typeof setTimeout>;
+	private commandTimeoutDefaultMs = 5_000;
+	private commandTimeoutMinMs = 3_000;
+	private commandTimeoutMaxMs = 15_000;
+	private commandTimeoutMarginMs = 1_000;
+	private smoothedRttMs?: number;
+	private stateChangedAt = Date.now();
+	private connectedAt?: number;
+	private lastInboundAt?: number;
+	private pendingWaitCancellations = new Set<(error: ConnectionClosedError) => void>();
+	private terminalAuthenticationFailure = false;
 	constructor(opts?: Partial<ClientOptions>) {
 		super();
 		this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => {
@@ -150,99 +243,255 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		if(opts?.joinDelayMs !== undefined) {
 			this.pendingChannelJoinDelayMs = opts.joinDelayMs;
 		}
+		if(opts?.pingIntervalMs !== undefined) {
+			this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1000;
+		}
+		if(opts?.pingTimeoutMs !== undefined) {
+			this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1000;
+		}
+		this.socketOpenTimeoutMs = opts?.socketOpenTimeoutMs ?? this.socketOpenTimeoutMs;
+		this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs;
+		this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs;
+		this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs;
+		this.reconnectBaseDelayMs = opts?.reconnectBaseDelayMs ?? this.reconnectBaseDelayMs;
+		this.reconnectMultiplier = opts?.reconnectMultiplier ?? this.reconnectMultiplier;
+		this.reconnectMaxDelayMs = opts?.reconnectMaxDelayMs ?? this.reconnectMaxDelayMs;
+		this.reconnectStableResetMs = opts?.reconnectStableResetMs ?? this.reconnectStableResetMs;
+		this.random = opts?.random ?? this.random;
+		this.commandTimeoutDefaultMs = opts?.commandTimeoutDefaultMs ?? this.commandTimeoutDefaultMs;
+		this.commandTimeoutMinMs = opts?.commandTimeoutMinMs ?? this.commandTimeoutMinMs;
+		this.commandTimeoutMaxMs = opts?.commandTimeoutMaxMs ?? this.commandTimeoutMaxMs;
+		this.commandTimeoutMarginMs = opts?.commandTimeoutMarginMs ?? this.commandTimeoutMarginMs;
+	}
+	private setState(current: ConnectionState) {
+		if(this.state === current) return;
+		const previous = this.state;
+		this.state = current;
+		this.stateChangedAt = Date.now();
+		this.emit('stateChange', { previous, current, generation: this.generation });
+		clearTimeout(this.reconnectStableTimer);
+		if(current === 'ready') {
+			this.reconnectStableTimer = setTimeout(() => {
+				if(this.state === 'ready') this.keepalive.reconnectAttempts = 0;
+			}, this.reconnectStableResetMs);
+			(this.reconnectStableTimer as { unref?(): void; }).unref?.();
+		}
+	}
+	get connectionStatus(): ConnectionStatus {
+		return Object.freeze({
+			generation: this.generation,
+			state: this.state,
+			stateChangedAt: this.stateChangedAt,
+			connectedAt: this.connectedAt,
+			lastInboundAt: this.lastInboundAt,
+			lastPingSentAt: this.keepalive.lastPingSent,
+			lastPongReceivedAt: this.keepalive.lastPongReceivedAt,
+			latencyMs: this.keepalive.latencyMs,
+			reconnectAttempts: this.keepalive.reconnectAttempts,
+		});
 	}
 	connect() {
 		if(this.isConnected()) {
 			throw new Error('Client is already connected');
 		}
 		this.wasCloseCalled = false;
+		this.terminalAuthenticationFailure = false;
 		this.didConnectAnonymously = undefined;
+		this.generation++;
+		this.setState('connecting');
 		const socket = new WebSocket('wss://irc-ws.chat.twitch.tv:443');
 		this.socket = socket;
-		socket.onmessage = e => this.onSocketMessage(e);
-		socket.onclose = e => this.onSocketClose(e);
-		socket.onopen = e => this.onSocketOpen(e);
-		socket.onerror = e => this.onSocketError(e);
+		socket.onmessage = e => {
+			if(this.socket === socket) this.onSocketMessage(e);
+		};
+		socket.onclose = e => {
+			if(this.socket === socket) this.onSocketClose(e);
+		};
+		socket.onopen = e => {
+			if(this.socket === socket) {
+				void this.onSocketOpen(socket, e).catch(error => {
+					if(this.socket === socket) {
+						const authenticationError = error instanceof AuthenticationError
+							? error
+							: new AuthenticationError('Failed to obtain an IRC authentication token', true, { cause: error });
+						this.emit('error', authenticationError);
+						this.requestReconnect('Connection setup failed');
+					}
+				});
+			}
+		};
+		socket.onerror = e => {
+			if(this.socket === socket) this.onSocketError(e);
+		};
+		this.socketOpenTimeout = setTimeout(() => {
+			if(this.socket === socket && socket.readyState !== WebSocket.OPEN) {
+				this.requestReconnect('WebSocket open timeout exceeded');
+			}
+		}, this.socketOpenTimeoutMs);
+		(this.socketOpenTimeout as { unref?(): void; }).unref?.();
 	}
 	close() {
 		this.wasCloseCalled = true;
-		if(this.isConnected()) {
-			this.socket.close();
-		}
+		this.setState('closing');
+		this.keepalive.cancelReconnect?.();
+		this.closeSocket();
 	}
-	async reconnect(reason: string = 'reconnect called') {
+	reconnect(reason: string = 'reconnect called') {
+		if(this.reconnectPromise) return this.reconnectPromise;
+		this.reconnectPromise = this.performReconnect(reason).finally(() => {
+			this.reconnectPromise = undefined;
+		});
+		return this.reconnectPromise;
+	}
+	private async performReconnect(reason: string) {
 		if(this.keepalive.reconnectTimeout) {
 			throw new Error('Cannot reconnect while already reconnecting');
 		}
-		this.close();
-		const reconnectWaitTime = Math.min(1000 * 1.23 ** this.keepalive.reconnectAttempts++, 60_000);
-		this.emit('reconnecting', {
-			attempts: this.keepalive.reconnectAttempts,
-			waitTime: reconnectWaitTime,
-			reason
-		});
-		let hasSettled = false;
-		let resolve: () => void;
-		let reject: (reason: any) => void;
-		const promise = new Promise<void>((res, rej) => {
-			resolve = res;
-			reject = rej;
-		});
-		this.keepalive.cancelReconnect = () => {
-			if(this.keepalive.reconnectTimeout) {
+		let cancel!: () => void;
+		const cancellation = new Promise<never>((_, reject) => {
+			cancel = () => {
 				clearTimeout(this.keepalive.reconnectTimeout);
 				this.keepalive.reconnectTimeout = undefined;
-			}
-			if(!hasSettled) {
-				hasSettled = true;
 				reject(new Error('Reconnect cancelled'));
-			}
-		};
-		this.keepalive.reconnectTimeout = setTimeout(() => {
-			this.keepalive.cancelReconnect = undefined;
-			this.keepalive.reconnectTimeout = undefined;
-			if(!hasSettled) {
-				hasSettled = true;
-				this.connect();
-				resolve();
-			}
-		}, reconnectWaitTime);
+			};
+		});
+		this.keepalive.cancelReconnect = cancel;
 		try {
-			await promise;
-		} catch(err) {
-			if(this.keepalive.reconnectTimeout) {
-				clearTimeout(this.keepalive.reconnectTimeout);
+			let retryReason: string | undefined = reason;
+			while(retryReason !== undefined) {
+				retryReason = await Promise.race([ this.attemptReconnect(retryReason), cancellation ]);
 			}
+		} finally {
+			this.failAttempt = undefined;
 			this.keepalive.cancelReconnect = undefined;
-			this.keepalive.reconnectTimeout = undefined;
-			throw err;
 		}
 	}
+	/** Resolves with `undefined` once authenticated, or with the reason the attempt failed and has to be retried. */
+	private attemptReconnect(reason: string) {
+		this.closeSocket();
+		this.setState('reconnecting');
+		const exponentialDelay = Math.min(
+			this.reconnectBaseDelayMs * this.reconnectMultiplier ** this.keepalive.reconnectAttempts++,
+			this.reconnectMaxDelayMs,
+		);
+		const reconnectWaitTime = exponentialDelay / 2 + this.random() * exponentialDelay / 2;
+		return new Promise<string | undefined>((resolve, reject) => {
+			this.keepalive.reconnectTimeout = setTimeout(() => {
+				this.keepalive.reconnectTimeout = undefined;
+				const settle = (failure?: string) => {
+					this.off('stateChange', listener);
+					this.failAttempt = undefined;
+					if(this.terminalAuthenticationFailure) {
+						reject(new AuthenticationError('Reconnect stopped: authentication failed', false));
+					} else {
+						resolve(failure);
+					}
+				};
+				const listener = ({ current }: { current: ConnectionState; }) => {
+					if(current === 'connected') settle();
+				};
+				this.on('stateChange', listener);
+				this.failAttempt = settle;
+				this.connect();
+			}, reconnectWaitTime);
+			this.emit('reconnecting', {
+				attempts: this.keepalive.reconnectAttempts,
+				waitTime: reconnectWaitTime,
+				reason,
+				generation: this.generation,
+				state: this.state,
+				scheduledAt: Date.now() + reconnectWaitTime,
+			});
+		});
+	}
+	private waitForState(target: ConnectionState) {
+		if(this.state === target || (target === 'connected' && (this.state === 'joining' || this.state === 'ready'))) {
+			return Promise.resolve();
+		}
+		return new Promise<void>(resolve => {
+			const listener = ({ current }: { current: ConnectionState; }) => {
+				if(current === target || (target === 'connected' && (current === 'joining' || current === 'ready'))) {
+					this.off('stateChange', listener);
+					resolve();
+				}
+			};
+			this.on('stateChange', listener);
+		});
+	}
+	waitUntilReady() {
+		return this.waitForState('ready');
+	}
+	private closeSocket() {
+		this.stopKeepalive();
+		clearTimeout(this.socketOpenTimeout);
+		clearTimeout(this.authenticationTimeout);
+		clearTimeout(this.reconnectStableTimer);
+		if(this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED) {
+			this.socket.close();
+		}
+	}
+	private requestReconnect(reason: string) {
+		// A reconnect is already waiting on this socket: fail its attempt so that it schedules the next one.
+		if(this.failAttempt) {
+			this.failAttempt(reason);
+			return;
+		}
+		void this.reconnect(reason).catch(err => {
+			// The rejection of the credentials has been emitted already.
+			if(!this.terminalAuthenticationFailure) this.emit('error', err as Error);
+		});
+	}
 	private onSocketMessage(event: MessageEvent<string>) {
-		event.data.trim().split('\r\n').forEach(line => this.onIrcLine(line));
+		this.lastInboundAt = Date.now();
+		event.data.trim().split('\r\n').forEach(line => {
+			try {
+				if(!this.onIrcLine(line)) {
+					this.emit('error', new ProtocolError('Unable to parse IRC line', line));
+				}
+			} catch(error) {
+				this.emit('error', error instanceof ProtocolError
+					? error
+					: new ProtocolError('IRC message handler failed', line, { cause: error }));
+			}
+		});
 	}
 	private onSocketClose(event: CloseEvent) {
 		clearInterval(this.keepalive.pingInterval);
 		clearTimeout(this.keepalive.pingTimeout);
 		this.clearChannels();
-		if(!this.wasCloseCalled && !this.keepalive.cancelReconnect) {
-			this.reconnect('Socket was closed unexpectedly').catch(err => {
-				this.emit('error', err);
-			});
+		this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation));
+		if(this.wasCloseCalled) this.setState('disconnected');
+		if(!this.wasCloseCalled && !this.terminalAuthenticationFailure && !this.keepalive.cancelReconnect) {
+			this.requestReconnect('Socket was closed unexpectedly');
+		} else if(!this.wasCloseCalled) {
+			this.failAttempt?.('Socket was closed unexpectedly');
 		}
 		this.emit('close', {
 			reason: event.reason,
 			code: event.code,
-			wasCloseCalled: this.wasCloseCalled
+			wasCloseCalled: this.wasCloseCalled,
+			wasClean: event.wasClean,
+			generation: this.generation,
+			state: this.state,
+			lastInboundAt: this.lastInboundAt,
 		});
 	}
-	private async onSocketOpen(event: Event) {
-		this.keepalive.reconnectAttempts = 0;
+	private cancelPendingWaits(error: ConnectionClosedError) {
+		for(const cancel of [...this.pendingWaitCancellations]) cancel(error);
+	}
+	private async onSocketOpen(socket: WebSocket, event: Event) {
+		clearTimeout(this.socketOpenTimeout);
+		this.setState('authenticating');
 		// "schmoopiie" is the default anonymous token historically. It is the name of the original tmi.js author.
 		let token = 'schmoopiie';
 		let isAnon = this.identity.isAnonymous();
 		if(!isAnon) {
-			const tokenValue = await this.identity.getToken();
+			const tokenValue = await this.withTimeout(
+				this.identity.getToken(),
+				this.tokenTimeoutMs,
+				new AuthenticationError('IRC authentication token resolution timed out', true),
+			);
+			if(this.socket !== socket) return;
 			// If the string is empty or possibly nullish, fallback to being anonymous.
 			if(tokenValue) {
 				token = `oauth:${tokenValue}`;
@@ -251,10 +500,22 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 				isAnon = true;
 			}
 		}
+		if(this.socket !== socket) return;
 		this.didConnectAnonymously = isAnon;
 		this.sendIrc({ command: 'CAP REQ', params: [ 'twitch.tv/commands', 'twitch.tv/tags' ] });
 		this.sendIrc({ command: 'PASS', params: [ token ] });
 		this.sendIrc({ command: 'NICK', params: [ isAnon ? 'justinfan123456' : 'justinfan' ] })
+		this.authenticationTimeout = setTimeout(() => {
+			this.requestReconnect('IRC authentication timeout exceeded');
+		}, this.authenticationTimeoutMs);
+		(this.authenticationTimeout as { unref?(): void; }).unref?.();
+	}
+	private withTimeout<T>(promise: Promise<T>, timeoutMs: number, error: Error) {
+		return new Promise<T>((resolve, reject) => {
+			const timeout = setTimeout(() => reject(error), timeoutMs);
+			(timeout as { unref?(): void; }).unref?.();
+			promise.then(value => { clearTimeout(timeout); resolve(value); }, error => { clearTimeout(timeout); reject(error); });
+		});
 	}
 	private onSocketError(event: Event) {
 		this.emit('socketError', event);
@@ -283,9 +544,10 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	onIrcLine(line: string) {
 		const ircMessage = parse(line, irc.parseTag);
 		if(!ircMessage) {
-			return;
+			return false;
 		}
 		this.onIrcMessage(ircMessage);
+		return true;
 	}
 	onIrcMessage(ircMessage: IrcMessage) {
 		this.emit('ircMessage', ircMessage);
@@ -343,12 +605,20 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	}
 	private handlePONG(ircMessage: IrcMessage) {
 		clearTimeout(this.keepalive.pingTimeout);
+		this.keepalive.pingTimeout = undefined;
 		this.keepalive.lastPongReceivedAt = Date.now();
 		if(this.keepalive.lastPingSent === undefined) {
 			throw new Error('Received PONG without having sent a PING');
 		}
 		this.keepalive.latencyMs = this.keepalive.lastPongReceivedAt - this.keepalive.lastPingSent;
-		this.emit('pong');
+		this.smoothedRttMs = this.smoothedRttMs === undefined
+			? this.keepalive.latencyMs
+			: this.smoothedRttMs * 0.8 + this.keepalive.latencyMs * 0.2;
+		this.emit('pong', {
+			generation: this.generation,
+			latencyMs: this.keepalive.latencyMs,
+			receivedAt: this.keepalive.lastPongReceivedAt,
+		});
 	}
 	private handlePRIVMSG({ tags, prefix, channel: channelString, params }: irc.PRIVMSG.IrcMessage) {
 		type E = Message.Event;
@@ -917,15 +1187,21 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		const { msgId } = tags;
 		if(!msgId) {
 			const message = params[1];
-			this.close();
 			switch(message) {
 				case 'Login authentication failed':
 					// ':tmi.twitch.tv NOTICE * :Login authentication failed'
+					this.terminalAuthenticationFailure = true;
+					this.emit('error', new AuthenticationError(message, false));
+					this.closeSocket();
+					this.failAttempt?.(message);
 					break;
 				case 'Improperly formatted auth':
 					// ':tmi.twitch.tv NOTICE * :Improperly formatted auth'
-					const error = new Error(`Catatrophic error: ${message}`);
+					this.terminalAuthenticationFailure = true;
+					const error = new AuthenticationError(message, false);
 					this.emit('error', error);
+					this.closeSocket();
+					this.failAttempt?.(message);
 					break;
 			}
 			return;
@@ -1080,8 +1356,12 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		}
 	}
 	private handle376(ircMessage: IrcMessage) {
+		clearTimeout(this.authenticationTimeout);
 		this.identity.name = ircMessage.params[0];
-		this.emit('connect');
+		this.connectedAt = Date.now();
+		this.setState('connected');
+		this.startKeepalive();
+		this.emit('connect', { generation: this.generation, state: this.state, connectedAt: this.connectedAt });
 		this.joinPendingChannels();
 	}
 
@@ -1106,11 +1386,12 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		return result;
 	}
 	async join(channelName: string | Channel) {
+		this.setState('joining');
 		const channel = typeof channelName === 'string' ? Channel.toIrc(channelName) : channelName.toString();
 		const responder = this.waitForCommand<irc.JOIN.IrcMessage | irc.USERSTATE.IrcMessage>(
 			this.didConnectAnonymously ? 'JOIN' : 'USERSTATE',
 			m => m.prefix.nick ? m.prefix.nick === this.identity.name : true,
-			{ channelHint: channel }
+			{ channelHint: channel, timeoutMs: this.joinTimeoutMs }
 		);
 		this.sendIrc({ command: 'JOIN', channel });
 		await responder;
@@ -1162,11 +1443,25 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		return `tmi.js-${nonce}`;
 	}
 	private ping() {
+		if(this.keepalive.pingTimeout || !this.isConnected()) {
+			return;
+		}
 		this.keepalive.lastPingSent = Date.now();
 		this.sendIrc({ command: 'PING' });
 		this.keepalive.pingTimeout = setTimeout(() => {
-			this.reconnect('Ping timeout exceeded');
+			this.requestReconnect('Ping timeout exceeded');
 		}, this.keepalive.pingTimeoutSeconds * 1000);
+	}
+	private startKeepalive() {
+		this.stopKeepalive();
+		this.keepalive.pingInterval = setInterval(() => this.ping(), this.keepalive.pingIntervalSeconds * 1000);
+		(this.keepalive.pingInterval as { unref?(): void; }).unref?.();
+	}
+	private stopKeepalive() {
+		clearInterval(this.keepalive.pingInterval);
+		clearTimeout(this.keepalive.pingTimeout);
+		this.keepalive.pingInterval = undefined;
+		this.keepalive.pingTimeout = undefined;
 	}
 	private async joinPendingChannels() {
 		for(const channel of this.channelsPendingJoin) {
@@ -1180,6 +1475,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 				this.emit('error', newError);
 			}
 		}
+		if(this.isConnected()) this.setState('ready');
 	}
 	private waitForCommand<Command extends IrcMessage>(
 		command: Command['command'],
@@ -1191,8 +1487,15 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		}
 	) {
 		return new Promise<IrcMessage>((resolve, reject) => {
+			const generation = this.generation;
 			const failOnDrop = opts?.failOnDrop ?? true;
-			const timeoutMs = opts?.timeoutMs ?? Math.max(1000, Math.min(this.keepalive.maxWaitTimeoutMs, (this.keepalive.latencyMs ?? 500) * 2));
+			const adaptiveTimeout = this.smoothedRttMs === undefined
+				? this.commandTimeoutDefaultMs
+				: this.smoothedRttMs * 2 + this.commandTimeoutMarginMs;
+			const timeoutMs = opts?.timeoutMs ?? Math.max(
+				this.commandTimeoutMinMs,
+				Math.min(this.commandTimeoutMaxMs, adaptiveTimeout),
+			);
 			const channelHint = opts?.channelHint;
 			const commandListener = (ircMessage: IrcMessage) => {
 				if(
@@ -1217,13 +1520,17 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 				if(failOnDrop) {
 					this.off('messageDropped', dropListener);
 				}
+				this.pendingWaitCancellations.delete(cancelOnClose);
+			};
+			const cancelOnClose = (error: ConnectionClosedError) => {
+				if(error.generation !== generation) return;
+				stop();
+				clearTimeout(timeout);
+				reject(error);
 			};
 			const timeout = setTimeout(() => {
 				stop();
-				const err = new Error(
-					`Did not receive command in time (Command: ${command}, Waited: ${timeoutMs}ms)`,
-					{ cause: command }
-				);
+				const err = new CommandTimeoutError(command, channelHint, generation, timeoutMs);
 				reject(err);
 			}, timeoutMs);
 			// Support unreferencing Node.js timeouts:
@@ -1231,6 +1538,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 				(timeout as { unref?(): void; }).unref?.();
 			}
 			this.on('ircMessage', commandListener);
+			this.pendingWaitCancellations.add(cancelOnClose);
 			if(failOnDrop) {
 				this.on('messageDropped', dropListener);
 			}
