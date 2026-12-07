@@ -349,3 +349,48 @@ test('half-open connection recovers to ready with diagnostic generation change',
 	assert.ok(client.connectionStatus.connectedAt);
 	client.close();
 });
+
+test('reconnect keeps retrying while replacement sockets fail', async () => {
+	const client = createFastClient();
+	client.on('error', () => {});
+	client.connect();
+	const reconnect = client.reconnect('outage');
+	for(let index = 1; index <= 3; index++) {
+		while(!FakeWebSocket.instances[index]) await new Promise(resolve => setTimeout(resolve, 0));
+		FakeWebSocket.instances[index].emitClose();
+	}
+	await authenticateNextSocket(4);
+	await reconnect;
+
+	assert.equal(client.state, 'ready');
+	client.close();
+});
+
+test('reconnect retries when a replacement socket misses a deadline', async () => {
+	const client = new Client({ socketOpenTimeoutMs: 5, reconnectBaseDelayMs: 1 });
+	client.on('error', () => {});
+	client.connect();
+	FakeWebSocket.instances[0].readyState = FakeWebSocket.CONNECTING;
+	const reconnect = client.reconnect('outage');
+	while(!FakeWebSocket.instances[1]) await new Promise(resolve => setTimeout(resolve, 0));
+	FakeWebSocket.instances[1].readyState = FakeWebSocket.CONNECTING;
+	await authenticateNextSocket(2);
+	await reconnect;
+
+	assert.equal(client.state, 'ready');
+	client.close();
+});
+
+test('reconnect rejects when the replacement connection has its credentials refused', async () => {
+	const client = createFastClient();
+	const errors: Error[] = [];
+	client.on('error', error => errors.push(error));
+	client.connect();
+	const reconnect = client.reconnect('expired token');
+	while(!FakeWebSocket.instances[1]) await new Promise(resolve => setTimeout(resolve, 0));
+	FakeWebSocket.instances[1].emitMessage(':tmi.twitch.tv NOTICE * :Login authentication failed\r\n');
+
+	await assert.rejects(reconnect, AuthenticationError);
+	assert.equal(errors.length, 1);
+	assert.equal(client.keepalive.cancelReconnect, undefined);
+});

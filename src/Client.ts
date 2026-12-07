@@ -206,6 +206,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 	didConnectAnonymously?: boolean;
 	wasCloseCalled = false;
 	private reconnectPromise?: Promise<void>;
+	private failAttempt?: (reason: string) => void;
 	state: ConnectionState = 'disconnected';
 	private generation = 0;
 	private socketOpenTimeout?: ReturnType<typeof setTimeout>;
@@ -346,6 +347,27 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		if(this.keepalive.reconnectTimeout) {
 			throw new Error('Cannot reconnect while already reconnecting');
 		}
+		let cancel!: () => void;
+		const cancellation = new Promise<never>((_, reject) => {
+			cancel = () => {
+				clearTimeout(this.keepalive.reconnectTimeout);
+				this.keepalive.reconnectTimeout = undefined;
+				reject(new Error('Reconnect cancelled'));
+			};
+		});
+		this.keepalive.cancelReconnect = cancel;
+		try {
+			let retryReason: string | undefined = reason;
+			while(retryReason !== undefined) {
+				retryReason = await Promise.race([ this.attemptReconnect(retryReason), cancellation ]);
+			}
+		} finally {
+			this.failAttempt = undefined;
+			this.keepalive.cancelReconnect = undefined;
+		}
+	}
+	/** Resolves with `undefined` once authenticated, or with the reason the attempt failed and has to be retried. */
+	private attemptReconnect(reason: string) {
 		this.closeSocket();
 		this.setState('reconnecting');
 		const exponentialDelay = Math.min(
@@ -353,54 +375,34 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 			this.reconnectMaxDelayMs,
 		);
 		const reconnectWaitTime = exponentialDelay / 2 + this.random() * exponentialDelay / 2;
-		let hasSettled = false;
-		let resolve: () => void;
-		let reject: (reason: any) => void;
-		const promise = new Promise<void>((res, rej) => {
-			resolve = res;
-			reject = rej;
-		});
-		this.keepalive.cancelReconnect = () => {
-			if(this.keepalive.reconnectTimeout) {
-				clearTimeout(this.keepalive.reconnectTimeout);
+		return new Promise<string | undefined>((resolve, reject) => {
+			this.keepalive.reconnectTimeout = setTimeout(() => {
 				this.keepalive.reconnectTimeout = undefined;
-			}
-			if(!hasSettled) {
-				hasSettled = true;
-				reject(new Error('Reconnect cancelled'));
-			}
-		};
-		this.keepalive.reconnectTimeout = setTimeout(() => {
-			this.keepalive.reconnectTimeout = undefined;
-			if(!hasSettled) {
-				this.connect();
-				void this.waitForState('connected').then(() => {
-					if(!hasSettled) {
-						hasSettled = true;
-						this.keepalive.cancelReconnect = undefined;
-						resolve();
+				const settle = (failure?: string) => {
+					this.off('stateChange', listener);
+					this.failAttempt = undefined;
+					if(this.terminalAuthenticationFailure) {
+						reject(new AuthenticationError('Reconnect stopped: authentication failed', false));
+					} else {
+						resolve(failure);
 					}
-				}, reject);
-			}
-		}, reconnectWaitTime);
-		this.emit('reconnecting', {
-			attempts: this.keepalive.reconnectAttempts,
-			waitTime: reconnectWaitTime,
-			reason,
-			generation: this.generation,
-			state: this.state,
-			scheduledAt: Date.now() + reconnectWaitTime,
+				};
+				const listener = ({ current }: { current: ConnectionState; }) => {
+					if(current === 'connected') settle();
+				};
+				this.on('stateChange', listener);
+				this.failAttempt = settle;
+				this.connect();
+			}, reconnectWaitTime);
+			this.emit('reconnecting', {
+				attempts: this.keepalive.reconnectAttempts,
+				waitTime: reconnectWaitTime,
+				reason,
+				generation: this.generation,
+				state: this.state,
+				scheduledAt: Date.now() + reconnectWaitTime,
+			});
 		});
-		try {
-			await promise;
-		} catch(err) {
-			if(this.keepalive.reconnectTimeout) {
-				clearTimeout(this.keepalive.reconnectTimeout);
-			}
-			this.keepalive.cancelReconnect = undefined;
-			this.keepalive.reconnectTimeout = undefined;
-			throw err;
-		}
 	}
 	private waitForState(target: ConnectionState) {
 		if(this.state === target || (target === 'connected' && (this.state === 'joining' || this.state === 'ready'))) {
@@ -429,8 +431,14 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		}
 	}
 	private requestReconnect(reason: string) {
+		// A reconnect is already waiting on this socket: fail its attempt so that it schedules the next one.
+		if(this.failAttempt) {
+			this.failAttempt(reason);
+			return;
+		}
 		void this.reconnect(reason).catch(err => {
-			this.emit('error', err as Error);
+			// The rejection of the credentials has been emitted already.
+			if(!this.terminalAuthenticationFailure) this.emit('error', err as Error);
 		});
 	}
 	private onSocketMessage(event: MessageEvent<string>) {
@@ -455,6 +463,8 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 		if(this.wasCloseCalled) this.setState('disconnected');
 		if(!this.wasCloseCalled && !this.terminalAuthenticationFailure && !this.keepalive.cancelReconnect) {
 			this.requestReconnect('Socket was closed unexpectedly');
+		} else if(!this.wasCloseCalled) {
+			this.failAttempt?.('Socket was closed unexpectedly');
 		}
 		this.emit('close', {
 			reason: event.reason,
@@ -1183,6 +1193,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 					this.terminalAuthenticationFailure = true;
 					this.emit('error', new AuthenticationError(message, false));
 					this.closeSocket();
+					this.failAttempt?.(message);
 					break;
 				case 'Improperly formatted auth':
 					// ':tmi.twitch.tv NOTICE * :Improperly formatted auth'
@@ -1190,6 +1201,7 @@ export class Client extends EventEmitter<ToTuples<ClientEvents>> {
 					const error = new AuthenticationError(message, false);
 					this.emit('error', error);
 					this.closeSocket();
+					this.failAttempt?.(message);
 					break;
 			}
 			return;
